@@ -32,6 +32,18 @@ type GatewayRequest struct {
 	// the host system's resolver (Android: DnsResolver via dnsproxyd, so
 	// Private DNS/VPN DNS apply; elsewhere: /etc/resolv.conf upstreams).
 	DNSProxy bool `json:"dns_proxy,omitempty"`
+
+	// Metadata: proxy guest TCP connections to Address (IPv4 ip:port, such as
+	// cloud-init's 169.254.169.254:80) to the host Unix socket Socket, each
+	// prefixed with a PROXY protocol v2 header naming the guest (address,
+	// TLV 0xE0 = its MAC, TLV 0xE1 = its lease's switch port).
+	Metadata *GatewayMetadata `json:"metadata,omitempty"`
+}
+
+// GatewayMetadata configures the gateway's metadata proxy.
+type GatewayMetadata struct {
+	Address string `json:"address"`
+	Socket  string `json:"socket"`
 }
 
 // GatewayV4 is the gateway's IPv4 side: it owns Address/PrefixLen and NATs

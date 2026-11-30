@@ -49,6 +49,16 @@ func (m *Manager) CreateGateway(req api.GatewayRequest) (api.GatewayInfo, error)
 		Deny:                  req.Deny,
 		DNSProxy:              req.DNSProxy,
 	}
+	if req.Metadata != nil {
+		addr, err := netip.ParseAddrPort(req.Metadata.Address)
+		if err != nil || !addr.Addr().Is4() || addr.Port() == 0 {
+			return api.GatewayInfo{}, fmt.Errorf("bad metadata address %q: want IPv4 ip:port", req.Metadata.Address)
+		}
+		if req.Metadata.Socket == "" || req.Metadata.Socket[0] != '/' {
+			return api.GatewayInfo{}, fmt.Errorf("bad metadata socket %q: want an absolute path", req.Metadata.Socket)
+		}
+		cfg.Metadata = &gateway.MetadataConfig{Address: addr, Socket: req.Metadata.Socket}
+	}
 	if req.MAC != "" {
 		mac, err := net.ParseMAC(req.MAC)
 		if err != nil {

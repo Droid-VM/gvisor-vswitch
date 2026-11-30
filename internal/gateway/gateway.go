@@ -61,6 +61,10 @@ type Config struct {
 	// DNSProxy: serve DNS on the gateway addresses :53 through the host
 	// system resolver.
 	DNSProxy bool
+
+	// Metadata: optional virtual address proxied to a host Unix socket with a
+	// PROXY protocol v2 header (cloud-init's 169.254.169.254:80).
+	Metadata *MetadataConfig
 }
 
 // FrameHandler inspects an ingress frame before it reaches the netstack
@@ -169,6 +173,11 @@ func New(sw *switchcore.Switch, cfg Config) (*Gateway, error) {
 	if cfg.IPv6 != nil {
 		gwAddrs.Add(tcpip.AddrFromSlice(cfg.IPv6.Address.To16()))
 	}
+	if cfg.Metadata != nil {
+		// Answered on ARP like a gateway address: a guest with an on-link
+		// 169.254.0.0/16 route resolves it instead of using its router.
+		gwAddrs.Add(tcpip.AddrFrom4(cfg.Metadata.Address.Addr().As4()))
+	}
 
 	g := &Gateway{
 		cfg:       cfg,
@@ -198,7 +207,11 @@ func New(sw *switchcore.Switch, cfg Config) (*Gateway, error) {
 	}
 
 	// Transport handlers: dynamic forward tables + transparent routing.
-	fwdTcp := tcp.NewForwarder(s, 0, 10, sns.DynTcpRoutingHandler(state, g.fwdTable, dnsProxy))
+	tcpHandler := sns.DynTcpRoutingHandler(state, g.fwdTable, dnsProxy)
+	if cfg.Metadata != nil {
+		tcpHandler = g.metadataTCP(tcpHandler)
+	}
+	fwdTcp := tcp.NewForwarder(s, 0, 10, tcpHandler)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, fwdTcp.HandlePacket)
 	fwdUdp := udp.NewForwarder(s, sns.DynUdpRoutingHandler(s, state, g.fwdTable, dnsProxy))
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, fwdUdp.HandlePacket)
