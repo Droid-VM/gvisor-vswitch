@@ -68,6 +68,13 @@ type PortRequest struct {
 	STP         bool   `json:"stp,omitempty"`          // participate in spanning tree
 	STPCost     uint32 `json:"stp_cost,omitempty"`     // path cost (default 100)
 	STPPriority uint8  `json:"stp_priority,omitempty"` // port priority (default 128)
+
+	// Per-port QoS / weak-network emulation (#60).
+	RxRateKbps  uint32  `json:"rx_rate_kbps,omitempty"`
+	TxRateKbps  uint32  `json:"tx_rate_kbps,omitempty"`
+	DelayMs     uint32  `json:"delay_ms,omitempty"`
+	JitterMs    uint32  `json:"jitter_ms,omitempty"`
+	LossPercent float64 `json:"loss_percent,omitempty"`
 }
 
 // Attrs converts the request's policy fields. An omitted vlan defaults to
@@ -96,6 +103,11 @@ func (r *PortRequest) Attrs() (switchcore.PortAttrs, error) {
 	attrs.STP = r.STP
 	attrs.STPCost = r.STPCost
 	attrs.STPPriority = r.STPPriority
+	attrs.RxRateKbps = r.RxRateKbps
+	attrs.TxRateKbps = r.TxRateKbps
+	attrs.DelayMs = r.DelayMs
+	attrs.JitterMs = r.JitterMs
+	attrs.LossPercent = r.LossPercent
 	return attrs, nil
 }
 
@@ -114,6 +126,12 @@ type PortPatch struct {
 	STP         *bool   `json:"stp,omitempty"`
 	STPCost     *uint32 `json:"stp_cost,omitempty"`
 	STPPriority *uint8  `json:"stp_priority,omitempty"`
+
+	RxRateKbps  *uint32  `json:"rx_rate_kbps,omitempty"`
+	TxRateKbps  *uint32  `json:"tx_rate_kbps,omitempty"`
+	DelayMs     *uint32  `json:"delay_ms,omitempty"`
+	JitterMs    *uint32  `json:"jitter_ms,omitempty"`
+	LossPercent *float64 `json:"loss_percent,omitempty"`
 }
 
 // Apply merges the patch into attrs.
@@ -144,6 +162,21 @@ func (p *PortPatch) Apply(attrs switchcore.PortAttrs) (switchcore.PortAttrs, err
 	}
 	if p.STPPriority != nil {
 		attrs.STPPriority = *p.STPPriority
+	}
+	if p.RxRateKbps != nil {
+		attrs.RxRateKbps = *p.RxRateKbps
+	}
+	if p.TxRateKbps != nil {
+		attrs.TxRateKbps = *p.TxRateKbps
+	}
+	if p.DelayMs != nil {
+		attrs.DelayMs = *p.DelayMs
+	}
+	if p.JitterMs != nil {
+		attrs.JitterMs = *p.JitterMs
+	}
+	if p.LossPercent != nil {
+		attrs.LossPercent = *p.LossPercent
 	}
 	if p.PortSecurity != nil {
 		var s *string

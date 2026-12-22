@@ -68,6 +68,13 @@ type PortAttrs struct {
 	STPCost uint32
 	// STPPriority is the port priority for the STP port ID (default 128).
 	STPPriority uint8
+
+	// Userspace per-port QoS / weak-network emulation (#60).
+	RxRateKbps  uint32
+	TxRateKbps  uint32
+	DelayMs     uint32
+	JitterMs    uint32
+	LossPercent float64
 }
 
 // PortStats are per-port traffic counters (frames the switch saw from and
@@ -89,6 +96,9 @@ func (a PortAttrs) validate() error {
 	}
 	if a.VLAN < 0 || a.VLAN > VLANTrunk {
 		return fmt.Errorf("vlan must be 0 (untagged-only), 1-4094 (access) or 4095 (trunk), got %d", a.VLAN)
+	}
+	if a.LossPercent < 0 || a.LossPercent > 100 {
+		return fmt.Errorf("loss_percent %v out of range [0, 100]", a.LossPercent)
 	}
 	return nil
 }

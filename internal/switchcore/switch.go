@@ -27,6 +27,8 @@ type portEntry struct {
 	blockReason string
 	// storm is the flooded-ingress rate limiter.
 	storm stormBucket
+	// qos enforces per-port rate limits and weak-network emulation (#60).
+	qos portQoS
 	// stpState gates the dataplane; zero value (forwarding) keeps
 	// non-participating ports unaffected.
 	stpState atomic.Uint32
@@ -424,6 +426,11 @@ func (s *Switch) deliver(src *portEntry, frame []byte) {
 	}
 
 	srcMAC := f.srcMAC()
+	if (srcAttrs.RxRateKbps > 0 || srcAttrs.LossPercent > 0) && !src.qos.allowRx(srcAttrs, len(frame)) {
+		src.stats.rxDropped.Add(1)
+		s.mu.RUnlock()
+		return
+	}
 	if srcAttrs.SecurityMAC != nil {
 		var want [macLen]byte
 		copy(want[:], srcAttrs.SecurityMAC)
@@ -448,6 +455,32 @@ func (s *Switch) deliver(src *portEntry, frame []byte) {
 
 	send := func(dst *portEntry) {
 		out := v.egressFrame(dst.attrs)
+		if (dst.attrs.TxRateKbps > 0 || dst.attrs.LossPercent > 0) && !dst.qos.allowTx(dst.attrs, len(out)) {
+			dst.stats.txDropped.Add(1)
+			return
+		}
+		if d := computeDelay(dst.attrs.DelayMs, dst.attrs.JitterMs); d > 0 {
+			if dst.qos.inFlight.Add(1) > maxInFlightDelayedFrames {
+				dst.qos.inFlight.Add(-1)
+				dst.stats.txDropped.Add(1)
+				return
+			}
+			copied := make([]byte, len(out))
+			copy(copied, out)
+			time.AfterFunc(d, func() {
+				defer dst.qos.inFlight.Add(-1)
+				if dst.gone.Load() {
+					return
+				}
+				if dst.port.Send(meta, copied) {
+					dst.stats.txFrames.Add(1)
+					dst.stats.txBytes.Add(uint64(len(copied)))
+				} else {
+					dst.stats.txDropped.Add(1)
+				}
+			})
+			return
+		}
 		if dst.port.Send(meta, out) {
 			dst.stats.txFrames.Add(1)
 			dst.stats.txBytes.Add(uint64(len(out)))
