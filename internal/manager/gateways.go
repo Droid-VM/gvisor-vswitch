@@ -59,6 +59,20 @@ func (m *Manager) CreateGateway(req api.GatewayRequest) (api.GatewayInfo, error)
 		}
 		cfg.Metadata = &gateway.MetadataConfig{Address: addr, Socket: req.Metadata.Socket}
 	}
+	if req.Proxy != nil {
+		if req.Proxy.Type != "socks5" && req.Proxy.Type != "http" {
+			return api.GatewayInfo{}, fmt.Errorf("bad proxy type %q: want socks5 or http", req.Proxy.Type)
+		}
+		if req.Proxy.Address == "" {
+			return api.GatewayInfo{}, fmt.Errorf("proxy address is required")
+		}
+		cfg.Proxy = &gateway.ProxyConfig{
+			Type:     req.Proxy.Type,
+			Address:  req.Proxy.Address,
+			Username: req.Proxy.Username,
+			Password: req.Proxy.Password,
+		}
+	}
 	if req.MAC != "" {
 		mac, err := net.ParseMAC(req.MAC)
 		if err != nil {

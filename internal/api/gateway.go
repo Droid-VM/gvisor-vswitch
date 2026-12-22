@@ -38,6 +38,18 @@ type GatewayRequest struct {
 	// prefixed with a PROXY protocol v2 header naming the guest (address,
 	// TLV 0xE0 = its MAC, TLV 0xE1 = its lease's switch port).
 	Metadata *GatewayMetadata `json:"metadata,omitempty"`
+
+	// Proxy: transparently forward outbound guest TCP connections through a
+	// host SOCKS5 or HTTP CONNECT proxy (#58).
+	Proxy *GatewayProxy `json:"proxy,omitempty"`
+}
+
+// GatewayProxy configures transparent outbound TCP proxying.
+type GatewayProxy struct {
+	Type     string `json:"type"` // "socks5" or "http"
+	Address  string `json:"address"`
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
 }
 
 // GatewayMetadata configures the gateway's metadata proxy.

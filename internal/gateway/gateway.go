@@ -65,6 +65,9 @@ type Config struct {
 	// Metadata: optional virtual address proxied to a host Unix socket with a
 	// PROXY protocol v2 header (cloud-init's 169.254.169.254:80).
 	Metadata *MetadataConfig
+
+	// Proxy: optional transparent outbound TCP proxy (SOCKS5 / HTTP CONNECT) (#58).
+	Proxy *ProxyConfig
 }
 
 // FrameHandler inspects an ingress frame before it reaches the netstack
@@ -208,6 +211,9 @@ func New(sw *switchcore.Switch, cfg Config) (*Gateway, error) {
 
 	// Transport handlers: dynamic forward tables + transparent routing.
 	tcpHandler := sns.DynTcpRoutingHandler(state, g.fwdTable, dnsProxy)
+	if cfg.Proxy != nil {
+		tcpHandler = g.proxyTCP(tcpHandler)
+	}
 	if cfg.Metadata != nil {
 		tcpHandler = g.metadataTCP(tcpHandler)
 	}
