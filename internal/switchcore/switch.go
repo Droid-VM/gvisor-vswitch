@@ -35,6 +35,8 @@ type portEntry struct {
 	stpState atomic.Uint32
 	// portNum is a small stable number used in the STP port ID.
 	portNum uint16
+	// mirrors is the switch's list.
+	mirrors *atomic.Pointer[[]*Mirror]
 }
 
 // STP dataplane states (zero value = forwarding so that ports outside the
@@ -111,6 +113,9 @@ type Switch struct {
 	downMu sync.RWMutex
 	downCB []func(portID string)
 
+	mirrorMu sync.Mutex
+	mirrors  atomic.Pointer[[]*Mirror]
+
 	stop     chan struct{}
 	stopOnce sync.Once
 }
@@ -170,7 +175,7 @@ func (s *Switch) AddPort(p Port, attrs PortAttrs) error {
 		return fmt.Errorf("port %q already exists", id)
 	}
 	s.portNumSeq++
-	e := &portEntry{id: id, port: p, attrs: attrs, portNum: s.portNumSeq}
+	e := &portEntry{id: id, port: p, attrs: attrs, portNum: s.portNumSeq, mirrors: &s.mirrors}
 	s.ports[id] = e
 	s.stp.portChangedLocked(e)
 	return nil
@@ -362,11 +367,14 @@ func (s *Switch) Deliver(srcID string, frame []byte) {
 	s.deliver(src, frame, false)
 }
 
-// send hands one frame to the port and counts it.
+// send hands one frame to the port, counts it and shows it to the mirrors.
 func (e *portEntry) send(meta Meta, frame []byte) {
 	if e.port.Send(meta, frame) {
 		e.stats.txFrames.Add(1)
 		e.stats.txBytes.Add(uint64(len(frame)))
+		if mirrors := e.mirrors.Load(); mirrors != nil {
+			mirrorEgress(*mirrors, e.id, frame)
+		}
 	} else {
 		e.stats.txDropped.Add(1)
 	}
@@ -509,6 +517,9 @@ func (s *Switch) deliver(src *portEntry, frame []byte, paced bool) {
 
 	v := frameVariants{f: f, key: key}
 	meta := Meta{SrcPortID: srcID}
+	if mirrors := s.mirrors.Load(); mirrors != nil {
+		mirrorIngress(*mirrors, srcID, &v)
+	}
 
 	send := func(dst *portEntry) {
 		out := v.egressFrame(dst.attrs)

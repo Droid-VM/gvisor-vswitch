@@ -51,6 +51,9 @@ type Backend interface {
 	SetSTP(req STPRequest) error
 	GetSTP() STPResponse
 
+	// OpenMirror copies the frames of one port, or of the whole switch.
+	OpenMirror(port string) (Mirror, error)
+
 	GatewayBackend
 }
 
@@ -68,7 +71,13 @@ func Listen(listen, authToken string, b Backend) (*Server, error) {
 		return nil, fmt.Errorf("control socket %s %s: %w", network, addr, err)
 	}
 
-	srv := &http.Server{Handler: WithAuth(authToken, NewHandler(b))}
+	// A mirror streams until its reader leaves; Close must not wait for that.
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := &http.Server{
+		Handler:     WithAuth(authToken, NewHandler(b)),
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+	srv.RegisterOnShutdown(cancel)
 	go srv.Serve(ln)
 	return &Server{http: ln, srv: srv}, nil
 }
@@ -122,6 +131,8 @@ func NewHandler(b Backend) http.Handler {
 	mux.HandleFunc("PUT /api/v1/fdb/config", h.setFDBConfig)
 	mux.HandleFunc("GET /api/v1/stp", h.getSTP)
 	mux.HandleFunc("PUT /api/v1/stp", h.setSTP)
+
+	mux.HandleFunc("GET /api/v1/mirror", h.mirror)
 
 	registerGatewayRoutes(mux, h)
 	return mux

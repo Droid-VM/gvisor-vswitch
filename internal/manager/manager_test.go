@@ -2,8 +2,10 @@ package manager_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -523,5 +525,52 @@ func TestSTPAPI(t *testing.T) {
 	json.Unmarshal(body, &info)
 	if info.STPState != "" && info.STPState != "-" && info.STPState != "forwarding" {
 		t.Fatalf("port still gated after stp disable: %s", body)
+	}
+}
+
+func TestMirrorStream(t *testing.T) {
+	srv, _ := newAPI(t)
+	dir := t.TempDir()
+	conns := map[string]net.Conn{}
+	for _, id := range []string{"a", "b"} {
+		sock := filepath.Join(dir, id)
+		if resp, body := doJSON(t, "POST", srv.URL+"/api/v1/ports", api.PortRequest{
+			Identifier: id, Mode: "server", Transport: "unix", Local: sock,
+		}); resp.StatusCode/100 != 2 {
+			t.Fatalf("create %s: %d %s", id, resp.StatusCode, body)
+		}
+		conn, err := net.Dial("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conns[id] = conn
+	}
+	if resp, _ := doJSON(t, "GET", srv.URL+"/api/v1/mirror?port=nobody", nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("mirror of an unknown port: %d", resp.StatusCode)
+	}
+	resp, err := http.Get(srv.URL + "/api/v1/mirror?port=a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	header := make([]byte, api.MirrorRecordLen)
+	if _, err := io.ReadFull(resp.Body, header); err != nil || !bytes.Equal(header, make([]byte, len(header))) {
+		t.Fatalf("first record %x, %v", header, err)
+	}
+	sent := make([]byte, 60)
+	copy(sent, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 1, 0x88, 0xb5, 7})
+	before := time.Now()
+	conns["a"].Write(append(binary.BigEndian.AppendUint32(nil, uint32(len(sent))), sent...))
+	if _, err := io.ReadFull(resp.Body, header); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, binary.LittleEndian.Uint32(header))
+	if _, err := io.ReadFull(resp.Body, got); err != nil || !bytes.Equal(got, sent) {
+		t.Fatalf("mirrored %x, %v", got, err)
+	}
+	at := time.Unix(0, int64(binary.LittleEndian.Uint64(header[8:])))
+	if at.Before(before.Add(-time.Second)) || time.Since(at) > time.Minute || binary.LittleEndian.Uint32(header[4:]) != 0 {
+		t.Fatalf("time %v, header %x", at, header)
 	}
 }

@@ -311,6 +311,17 @@ VM 內 DHCP 拿 IP、`ping 10.0.100.2`、對外連線即可驗證。
 | Storm control | `"storm_pps": 1000` | 該 port 的 flood ingress（broadcast/multicast/未知 unicast）限速，超出丟棄並計入 `storm_dropped` |
 | 自環探測 | `"loop_detect": true` | 週期送探測 frame（預設 2s），從任何 port 收回自己的探測 = 有迴圈 → 自動停用該 port（`blocked_reason: "loop"`） |
 
+鏡像（抓包用）：
+
+```sh
+curl ... GET /api/v1/mirror          # 整台交換機：每個被接受的 frame 一份，VLAN 的 frame 帶標籤
+curl ... GET /api/v1/mirror?port=vm1 # 單一 port：該 port 收送的 frame，樣子與 port 所見相同
+```
+
+回應是不會結束的二進位串流，讀的一方斷線即停止。每筆記錄是 16 bytes 的 little-endian
+標頭（長度 u32、累計丟棄數 u32、1970 年起的奈秒 u64）加上 frame；第一筆長度為 0，表示
+鏡像已經開始。讀得太慢時丟棄鏡像的 frame 並計數，不影響轉發。
+
 Classic 802.1D STP（單樹）：
 
 ```sh
