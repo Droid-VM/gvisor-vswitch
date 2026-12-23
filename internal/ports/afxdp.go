@@ -386,6 +386,7 @@ func (p *afxdpPort) rxLoop(sockFD int, pollFallback bool) {
 		p.cb.RX.Release(nReceived)
 
 		for _, f := range frames {
+			completeChecksum(f)
 			p.ref.Deliver(f)
 		}
 	}
