@@ -3,58 +3,149 @@ package switchcore
 import (
 	"math/rand/v2"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
-const maxInFlightDelayedFrames = 4096
+const (
+	// maxQueuedFrames bounds what one direction of a port holds back.
+	maxQueuedFrames = 4096
+	// qosBurst is how much unused time a limited direction may catch up on.
+	qosBurst = 20 * time.Millisecond
+	// A frame that would wait longer than its queue holds is dropped. The
+	// queue holds qosQueueBytes, but always at least qosMinWait and at most
+	// qosMaxWait worth of traffic. A longer queue does not help: once it
+	// overflows, the sender has that many more frames to recover.
+	qosQueueBytes = 128 << 10
+	qosMinWait    = 25 * time.Millisecond
+	qosMaxWait    = 2 * time.Second
+)
 
-type byteBucket struct {
-	mu     sync.Mutex
-	tokens float64
-	last   time.Time
+// portQoS limits one port. Frames above the rate are queued rather than
+// dropped: TCP adapts to a growing delay, but a limiter that only drops makes
+// it collapse far below the rate that was set.
+type portQoS struct {
+	rx, tx frameQueue
 }
 
-func (b *byteBucket) allow(rateKbps uint32, frameBytes int) bool {
-	if rateKbps == 0 {
-		return true
-	}
-	bytesPerSec := float64(rateKbps) * 1000.0 / 8.0
-	burst := bytesPerSec * 0.25
-	if burst < float64(frameBytes) {
-		burst = float64(frameBytes)
-	}
-	if burst < 16384 {
-		burst = 16384
-	}
+// limitsChanged tells whether queued frames were timed with other limits.
+func limitsChanged(a, b PortAttrs) bool {
+	return a.RxRateKbps != b.RxRateKbps || a.TxRateKbps != b.TxRateKbps || a.DelayMs != b.DelayMs || a.JitterMs != b.JitterMs
+}
+
+// reset drops everything queued and forgets the pacing.
+func (q *portQoS) reset() {
+	q.rx.reset()
+	q.tx.reset()
+}
+
+type queuedFrame struct {
+	release time.Time
+	send    func()
+}
+
+// frameQueue sends frames in order, each at its own time.
+type frameQueue struct {
+	mu     sync.Mutex
+	frames []queuedFrame
+	// next is when the limited line is free again.
+	next time.Time
+	// last is the newest release time; later frames never overtake it.
+	last time.Time
+	// draining is set while a goroutine works on frames.
+	draining bool
+	wake     chan struct{}
+}
+
+type verdict int
+
+const (
+	sendNow verdict = iota
+	sendLater
+	dropFrame
+)
+
+// offer decides about one frame of size bytes. For sendLater it keeps the
+// function that send returns and calls it when the frame is due.
+func (q *frameQueue) offer(rateKbps uint32, delay time.Duration, size int, send func() func()) verdict {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	now := time.Now()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.last.IsZero() {
-		b.tokens = burst
-		b.last = now
-	} else {
-		elapsed := now.Sub(b.last).Seconds()
-		if elapsed > 0 {
-			b.tokens += elapsed * bytesPerSec
-			if b.tokens > burst {
-				b.tokens = burst
-			}
-			b.last = now
+	release := now
+	if rateKbps > 0 {
+		perByte := float64(8*time.Second) / (float64(rateKbps) * 1000)
+		start := q.next
+		if earliest := now.Add(-qosBurst); start.Before(earliest) {
+			start = earliest
+		}
+		limit := min(max(time.Duration(qosQueueBytes*perByte), qosMinWait), qosMaxWait)
+		if start.Sub(now) > limit {
+			return dropFrame
+		}
+		q.next = start.Add(time.Duration(float64(size) * perByte))
+		if start.After(now) {
+			release = start
 		}
 	}
-	cost := float64(frameBytes)
-	if b.tokens < cost {
-		return false
+	release = release.Add(delay)
+	if release.Before(q.last) {
+		release = q.last
 	}
-	b.tokens -= cost
-	return true
+	if !q.draining && !release.After(now) {
+		return sendNow
+	}
+	if len(q.frames) >= maxQueuedFrames {
+		return dropFrame
+	}
+	q.last = release
+	q.frames = append(q.frames, queuedFrame{release: release, send: send()})
+	if !q.draining {
+		q.draining = true
+		q.wake = make(chan struct{}, 1)
+		go q.drain(q.wake)
+	}
+	return sendLater
 }
 
-type portQoS struct {
-	rx       byteBucket
-	tx       byteBucket
-	inFlight atomic.Int32
+func (q *frameQueue) drain(wake <-chan struct{}) {
+	for {
+		q.mu.Lock()
+		if len(q.frames) == 0 {
+			q.frames = nil
+			q.draining = false
+			q.mu.Unlock()
+			return
+		}
+		head := q.frames[0]
+		wait := time.Until(head.release)
+		if wait <= 0 {
+			q.frames[0] = queuedFrame{}
+			q.frames = q.frames[1:]
+		}
+		q.mu.Unlock()
+		if wait <= 0 {
+			head.send()
+			continue
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-wake:
+			timer.Stop()
+		}
+	}
+}
+
+func (q *frameQueue) reset() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.frames = nil
+	q.next, q.last = time.Time{}, time.Time{}
+	if q.draining {
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func dropByLoss(lossPercent float64) bool {
@@ -80,18 +171,4 @@ func computeDelay(delayMs, jitterMs uint32) time.Duration {
 		return 0
 	}
 	return time.Duration(ms) * time.Millisecond
-}
-
-func (q *portQoS) allowRx(attrs PortAttrs, frameBytes int) bool {
-	if dropByLoss(attrs.LossPercent) {
-		return false
-	}
-	return q.rx.allow(attrs.RxRateKbps, frameBytes)
-}
-
-func (q *portQoS) allowTx(attrs PortAttrs, frameBytes int) bool {
-	if dropByLoss(attrs.LossPercent) {
-		return false
-	}
-	return q.tx.allow(attrs.TxRateKbps, frameBytes)
 }

@@ -1,6 +1,7 @@
 package switchcore
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"sync"
@@ -72,7 +73,7 @@ func (r *PortRef) Deliver(frame []byte) {
 		}
 		r.cached.Store(e)
 	}
-	r.sw.deliver(e, frame)
+	r.sw.deliver(e, frame, false)
 }
 
 type portCounters struct {
@@ -188,6 +189,7 @@ func (s *Switch) RemovePort(id string) {
 		return
 	}
 	e.gone.Store(true)
+	e.qos.reset()
 	e.port.Close()
 	s.portDown(id)
 }
@@ -243,6 +245,9 @@ func (s *Switch) UpdatePortAttrs(id string, attrs PortAttrs) error {
 	vlanChanged := e.attrs.VLAN != attrs.VLAN
 	if e.attrs.Disabled && !attrs.Disabled {
 		e.blockReason = "" // manual re-enable clears guard/loop blocks
+	}
+	if limitsChanged(e.attrs, attrs) {
+		e.qos.reset()
 	}
 	e.attrs = attrs
 	s.stp.portChangedLocked(e)
@@ -354,14 +359,53 @@ func (s *Switch) Deliver(srcID string, frame []byte) {
 	if !ok {
 		return
 	}
-	s.deliver(src, frame)
+	s.deliver(src, frame, false)
+}
+
+// send hands one frame to the port and counts it.
+func (e *portEntry) send(meta Meta, frame []byte) {
+	if e.port.Send(meta, frame) {
+		e.stats.txFrames.Add(1)
+		e.stats.txBytes.Add(uint64(len(frame)))
+	} else {
+		e.stats.txDropped.Add(1)
+	}
+}
+
+// sendPaced sends a frame to a port with a rate limit or a delay. The caller
+// holds Switch.mu.
+func (e *portEntry) sendPaced(meta Meta, frame []byte) {
+	delay := computeDelay(e.attrs.DelayMs, e.attrs.JitterMs)
+	switch e.qos.tx.offer(e.attrs.TxRateKbps, delay, len(frame), func() func() {
+		copied := bytes.Clone(frame)
+		return func() {
+			if !e.gone.Load() {
+				e.send(meta, copied)
+			}
+		}
+	}) {
+	case sendNow:
+		e.send(meta, frame)
+	case dropFrame:
+		e.stats.txDropped.Add(1)
+	}
+}
+
+// pace applies a port's ingress rate. A frame that must wait comes back
+// through deliver when it is due.
+func (s *Switch) pace(src *portEntry, rateKbps uint32, frame []byte) verdict {
+	return src.qos.rx.offer(rateKbps, 0, len(frame), func() func() {
+		copied := bytes.Clone(frame)
+		return func() { s.deliver(src, copied, true) }
+	})
 }
 
 // deliver is the forwarding pipeline. Lookups on the hot path are
 // pointer-based: the source entry comes in directly, and dynamic FDB hits
 // carry the destination entry pointer; only static FDB entries (which may
-// name not-yet-registered ports) resolve by ID.
-func (s *Switch) deliver(src *portEntry, frame []byte) {
+// name not-yet-registered ports) resolve by ID. paced marks a frame that has
+// already been counted and waited for its port's ingress rate.
+func (s *Switch) deliver(src *portEntry, frame []byte, paced bool) {
 	f, ok := parseFrame(frame)
 	if !ok {
 		return
@@ -374,8 +418,10 @@ func (s *Switch) deliver(src *portEntry, frame []byte) {
 		return
 	}
 	srcAttrs := src.attrs
-	src.stats.rxFrames.Add(1)
-	src.stats.rxBytes.Add(uint64(len(frame)))
+	if !paced {
+		src.stats.rxFrames.Add(1)
+		src.stats.rxBytes.Add(uint64(len(frame)))
+	}
 
 	if srcAttrs.Disabled {
 		src.stats.rxDropped.Add(1)
@@ -426,10 +472,21 @@ func (s *Switch) deliver(src *portEntry, frame []byte) {
 	}
 
 	srcMAC := f.srcMAC()
-	if (srcAttrs.RxRateKbps > 0 || srcAttrs.LossPercent > 0) && !src.qos.allowRx(srcAttrs, len(frame)) {
-		src.stats.rxDropped.Add(1)
-		s.mu.RUnlock()
-		return
+	if !paced {
+		if dropByLoss(srcAttrs.LossPercent) {
+			src.stats.rxDropped.Add(1)
+			s.mu.RUnlock()
+			return
+		}
+		if srcAttrs.RxRateKbps > 0 {
+			if v := s.pace(src, srcAttrs.RxRateKbps, frame); v != sendNow {
+				if v == dropFrame {
+					src.stats.rxDropped.Add(1)
+				}
+				s.mu.RUnlock()
+				return
+			}
+		}
 	}
 	if srcAttrs.SecurityMAC != nil {
 		var want [macLen]byte
@@ -455,38 +512,15 @@ func (s *Switch) deliver(src *portEntry, frame []byte) {
 
 	send := func(dst *portEntry) {
 		out := v.egressFrame(dst.attrs)
-		if (dst.attrs.TxRateKbps > 0 || dst.attrs.LossPercent > 0) && !dst.qos.allowTx(dst.attrs, len(out)) {
+		if dropByLoss(dst.attrs.LossPercent) {
 			dst.stats.txDropped.Add(1)
 			return
 		}
-		if d := computeDelay(dst.attrs.DelayMs, dst.attrs.JitterMs); d > 0 {
-			if dst.qos.inFlight.Add(1) > maxInFlightDelayedFrames {
-				dst.qos.inFlight.Add(-1)
-				dst.stats.txDropped.Add(1)
-				return
-			}
-			copied := make([]byte, len(out))
-			copy(copied, out)
-			time.AfterFunc(d, func() {
-				defer dst.qos.inFlight.Add(-1)
-				if dst.gone.Load() {
-					return
-				}
-				if dst.port.Send(meta, copied) {
-					dst.stats.txFrames.Add(1)
-					dst.stats.txBytes.Add(uint64(len(copied)))
-				} else {
-					dst.stats.txDropped.Add(1)
-				}
-			})
+		if dst.attrs.TxRateKbps > 0 || dst.attrs.DelayMs > 0 || dst.attrs.JitterMs > 0 {
+			dst.sendPaced(meta, out)
 			return
 		}
-		if dst.port.Send(meta, out) {
-			dst.stats.txFrames.Add(1)
-			dst.stats.txBytes.Add(uint64(len(out)))
-		} else {
-			dst.stats.txDropped.Add(1)
-		}
+		dst.send(meta, out)
 	}
 
 	if !isMulticast(dstMAC) {
