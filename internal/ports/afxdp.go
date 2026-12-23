@@ -3,6 +3,7 @@
 package ports
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -26,11 +27,26 @@ import (
 // including veth).
 
 const (
+	xdpActionDrop = 1 // XDP_DROP
 	xdpActionPass = 2 // XDP_PASS: fallback for queues without a socket
 	// rxQueueIndexOffset is offsetof(struct xdp_md, rx_queue_index).
 	rxQueueIndexOffset = 16
 	afxdpMaxQueues     = 64
 	afxdpPollTimeout   = 500 // ms; bounds shutdown latency of the RX loop
+
+	// afxdpMaxRx is the largest frame the kernel fits in a UMEM frame (4096)
+	// behind its headroom. A VM hands over segmentation offload frames of up
+	// to 64 KiB, which AF_XDP can only drop.
+	afxdpMaxRx = 4096 - 256
+	// afxdpMaxTx is the largest frame Send accepts.
+	afxdpMaxTx = 3584
+	// largeMark is XORed into the EtherType of a frame that takes the other
+	// way in, so that the host's own network stack ignores it.
+	largeMark = 0x5a5a
+	// largeBatch bounds how many large frames one turn of the RX loop reads.
+	largeBatch = 64
+	// virtioNetHdrLen is the header PACKET_VNET_HDR puts before each frame.
+	virtioNetHdrLen = 10
 )
 
 // AFXDPConfig describes an af_xdp port.
@@ -49,6 +65,7 @@ type afxdpPort struct {
 
 	cb      *xdp.ControlBlock
 	sockFD  int
+	largeFD int // AF_PACKET socket for frames AF_XDP cannot take, or -1
 	prog    *ebpf.Program
 	xskMap  *ebpf.Map
 	xdpLink link.Link
@@ -60,9 +77,17 @@ type afxdpPort struct {
 	once   sync.Once
 }
 
-// buildRedirectObjects creates the XSK map and a minimal XDP program:
+// buildRedirectObjects creates the XSK map and the XDP program:
 //
-//	return bpf_redirect_map(&xsks_map, ctx->rx_queue_index, XDP_PASS);
+//	if (data_end - data <= afxdpMaxRx)
+//		return bpf_redirect_map(&xsks_map, ctx->rx_queue_index, XDP_PASS);
+//	if (h_proto is not IPv4, IPv6 or VLAN)
+//		return XDP_DROP;
+//	h_proto ^= largeMark;
+//	return XDP_PASS;
+//
+// A passed frame reaches the AF_PACKET socket with its offload information.
+// No protocol handler knows its EtherType, so the host never routes it.
 func buildRedirectObjects() (*ebpf.Map, *ebpf.Program, error) {
 	xskMap, err := ebpf.NewMap(&ebpf.MapSpec{
 		Name:       "gvsw_xsks",
@@ -78,7 +103,24 @@ func buildRedirectObjects() (*ebpf.Map, *ebpf.Program, error) {
 		Name: "gvsw_redirect",
 		Type: ebpf.XDP,
 		Instructions: asm.Instructions{
-			asm.LoadMem(asm.R2, asm.R1, rxQueueIndexOffset, asm.Word),
+			asm.LoadMem(asm.R2, asm.R1, 0, asm.Word), // data
+			asm.LoadMem(asm.R3, asm.R1, 4, asm.Word), // data_end
+			asm.Mov.Reg(asm.R4, asm.R3),
+			asm.Sub.Reg(asm.R4, asm.R2),
+			asm.JLE.Imm(asm.R4, afxdpMaxRx, "redirect"),
+			asm.Mov.Imm(asm.R0, xdpActionDrop),
+			asm.Mov.Reg(asm.R4, asm.R2),
+			asm.Add.Imm(asm.R4, 14),
+			asm.JGT.Reg(asm.R4, asm.R3, "exit"),
+			asm.LoadMem(asm.R5, asm.R2, 12, asm.Half),
+			asm.JEq.Imm(asm.R5, int32(ntohs(etherIPv4)), "pass"),
+			asm.JEq.Imm(asm.R5, int32(ntohs(etherIPv6)), "pass"),
+			asm.JNE.Imm(asm.R5, int32(ntohs(etherVLAN)), "exit"),
+			asm.Xor.Imm(asm.R5, largeMark).WithSymbol("pass"), // reads the same in both byte orders
+			asm.StoreMem(asm.R2, 12, asm.R5, asm.Half),
+			asm.Mov.Imm(asm.R0, xdpActionPass),
+			asm.Return().WithSymbol("exit"),
+			asm.LoadMem(asm.R2, asm.R1, rxQueueIndexOffset, asm.Word).WithSymbol("redirect"),
 			asm.LoadMapPtr(asm.R1, xskMap.FD()),
 			asm.Mov.Imm(asm.R3, xdpActionPass),
 			asm.FnRedirectMap.Call(),
@@ -91,6 +133,70 @@ func buildRedirectObjects() (*ebpf.Map, *ebpf.Program, error) {
 		return nil, nil, fmt.Errorf("load XDP program: %w", err)
 	}
 	return xskMap, prog, nil
+}
+
+// ntohs converts between network and host byte order.
+func ntohs(v uint16) uint16 {
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], v)
+	return binary.NativeEndian.Uint16(b[:])
+}
+
+// openLargeSocket opens the AF_PACKET socket that takes the frames the XDP
+// program passes on.
+func openLargeSocket(ifindex int) (int, error) {
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+	if err != nil {
+		return -1, err
+	}
+	err = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_VNET_HDR, 1)
+	if err == nil {
+		err = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_IGNORE_OUTGOING, 1)
+	}
+	if err == nil {
+		// Best effort: room for a full TCP window of 64 KiB frames.
+		unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 8<<20)
+		// Binding last: nothing is queued before the options are set.
+		err = unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: ntohs(unix.ETH_P_ALL), Ifindex: ifindex})
+	}
+	if err != nil {
+		unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
+// unmarkLarge undoes what the XDP program did to a passed frame. It reports
+// false for any other frame.
+func unmarkLarge(frame []byte) bool {
+	if len(frame) <= afxdpMaxRx {
+		return false
+	}
+	ether := binary.BigEndian.Uint16(frame[12:]) ^ largeMark
+	if ether != etherIPv4 && ether != etherIPv6 && ether != etherVLAN {
+		return false
+	}
+	binary.BigEndian.PutUint16(frame[12:], ether)
+	return true
+}
+
+// readLarge switches the frames waiting on the AF_PACKET socket.
+func (p *afxdpPort) readLarge(buf []byte) {
+	for range largeBatch {
+		n, err := unix.Read(p.largeFD, buf)
+		if err != nil || n < virtioNetHdrLen {
+			return
+		}
+		// struct virtio_net_hdr: flags, gso_type, hdr_len, gso_size, ...
+		mss := int(binary.NativeEndian.Uint16(buf[4:]))
+		frame := buf[virtioNetHdrLen:n]
+		if !unmarkLarge(frame) {
+			continue
+		}
+		for _, segment := range segmentTCP(frame, mss) {
+			p.ref.Deliver(segment)
+		}
+	}
 }
 
 // NewAFXDP attaches to cfg.Interface and returns the port.
@@ -117,6 +223,7 @@ func NewAFXDP(sw *switchcore.Switch, cfg AFXDPConfig) (ManagedPort, error) {
 		iface:   cfg.Interface,
 		ifindex: nlLink.Attrs().Index,
 		nlLink:  nlLink,
+		largeFD: -1,
 		closed:  make(chan struct{}),
 	}
 	fail := func(err error) (ManagedPort, error) {
@@ -130,6 +237,10 @@ func NewAFXDP(sw *switchcore.Switch, cfg AFXDPConfig) (ManagedPort, error) {
 			return fail(fmt.Errorf("set %s promisc: %w", cfg.Interface, err))
 		}
 		p.setPromisc = true
+	}
+
+	if p.largeFD, err = openLargeSocket(p.ifindex); err != nil {
+		return fail(fmt.Errorf("AF_PACKET socket on %s: %w", cfg.Interface, err))
 	}
 
 	if p.xskMap, p.prog, err = buildRedirectObjects(); err != nil {
@@ -221,8 +332,9 @@ func (p *afxdpPort) rxLoop(sockFD int, pollFallback bool) {
 	// 2 seconds (no netlink subscription); otherwise the netlink watcher
 	// handles removal and only POLLERR triggers a verification here.
 	idleTicks := 0
+	large := make([]byte, virtioNetHdrLen+1<<16+64)
 	for {
-		pfds := []unix.PollFd{{Fd: int32(sockFD), Events: unix.POLLIN}}
+		pfds := []unix.PollFd{{Fd: int32(sockFD), Events: unix.POLLIN}, {Fd: int32(p.largeFD), Events: unix.POLLIN}}
 		n, err := unix.Poll(pfds, afxdpPollTimeout)
 		if err != nil && !errors.Is(err, unix.EINTR) {
 			return // socket closed
@@ -252,6 +364,9 @@ func (p *afxdpPort) rxLoop(sockFD int, pollFallback bool) {
 		}
 		if n == 0 {
 			continue
+		}
+		if pfds[1].Revents != 0 {
+			p.readLarge(large)
 		}
 
 		nReceived, rxIndex := p.cb.RX.Peek()
@@ -290,7 +405,7 @@ func (p *afxdpPort) Send(_ switchcore.Meta, frame []byte) bool {
 	default:
 	}
 	// Frames must fit a UMEM frame (4096) minus the kernel's headroom.
-	if len(frame) > 3584 {
+	if len(frame) > afxdpMaxTx {
 		return false
 	}
 	p.cb.UMEM.Lock()
@@ -324,6 +439,9 @@ func (p *afxdpPort) Close() error {
 func (p *afxdpPort) teardown() {
 	if p.sockFD > 0 {
 		unix.Close(p.sockFD)
+	}
+	if p.largeFD >= 0 {
+		unix.Close(p.largeFD)
 	}
 	if p.xdpLink != nil {
 		p.xdpLink.Close()
