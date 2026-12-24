@@ -185,6 +185,19 @@ func (t *leaseTable) inUse(ip netip.Addr, mac, clientID string) bool {
 	return clientKey(l.MAC, l.ClientID) != clientKey(mac, clientID)
 }
 
+// takenFrom reports whether the address of b is held by a client b is not
+// meant for. One machine asks under several client IDs while it boots (the
+// firmware, the initramfs, cloud-init's dhcpcd, then systemd-networkd): a
+// lease b covers is its own, whatever ID it was given to.
+func (t *leaseTable) takenFrom(b *StaticBinding, mac, clientID string) bool {
+	if !t.inUse(b.IP, mac, clientID) {
+		return false
+	}
+	holder := t.get(b.IP)
+	return holder != nil &&
+		matchBinding([]*StaticBinding{b}, holder.PortID, holder.MAC, holder.ClientID) == nil
+}
+
 func (t *leaseTable) expireSweep() {
 	now := t.now()
 	t.mu.Lock()

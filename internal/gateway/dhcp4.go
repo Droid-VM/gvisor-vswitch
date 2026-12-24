@@ -246,7 +246,7 @@ func (s *dhcp4Server) selectIP(meta switchcore.Meta, cfg DHCP4Config, req *dhcpv
 	}
 
 	if b := matchBinding(bindings, meta.SrcPortID, mac, cid); b != nil {
-		if s.leases.inUse(b.IP, mac, cid) {
+		if s.leases.takenFrom(b, mac, cid) {
 			return netip.Addr{}
 		}
 		lease.IP = b.IP

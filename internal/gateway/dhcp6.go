@@ -239,7 +239,7 @@ func (s *dhcp6Server) selectIP6(meta switchcore.Meta, cfg DHCP6Config, srcMAC ne
 	}
 
 	if b := matchBinding(bindings, meta.SrcPortID, mac, duidHex); b != nil {
-		if s.leases.inUse(b.IP, mac, duidHex) {
+		if s.leases.takenFrom(b, mac, duidHex) {
 			return netip.Addr{}
 		}
 		lease.IP = b.IP

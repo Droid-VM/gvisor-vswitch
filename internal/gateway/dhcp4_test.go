@@ -212,6 +212,33 @@ func TestDHCP4StaticBindingPriority(t *testing.T) {
 	}
 }
 
+// cloud-init asks with dhcpcd's client ID, systemd-networkd right after it
+// with its own: the pinned address must go to both.
+func TestDHCP4StaticBindingSurvivesNewClientID(t *testing.T) {
+	sw, gw, vm := newDHCPTestGateway(t)
+	mac := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x15}
+	macStr := mac.String()
+	pinned := netip.MustParseAddr("10.0.99.66")
+	if err := gw.DHCP4().PutStatic(StaticBinding{ID: "pin", MAC: &macStr, IP: pinned}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"\xffdhcpcd", "\xffnetworkd"} {
+		sw.Deliver("vm1", discoverFrame(t, mac,
+			dhcpv4.WithOption(dhcpv4.OptClientIdentifier([]byte(id)))))
+		if got := vm.waitDHCP(t).YourIPAddr.String(); got != pinned.String() {
+			t.Fatalf("client ID %q was offered %s, want %s", id, got, pinned)
+		}
+	}
+
+	// Somebody else's lease on that address still stands.
+	other := Lease{IP: pinned, MAC: "02:00:00:00:00:99", PortID: "vm2", Expiry: time.Now().Add(time.Hour)}
+	gw.DHCP4().leases.set(other)
+	sw.Deliver("vm1", discoverFrame(t, mac))
+	if cur := gw.DHCP4().leases.get(pinned); cur == nil || cur.MAC != other.MAC {
+		t.Fatalf("lease = %+v, want the other client's", cur)
+	}
+}
+
 func TestDHCP4PortDownReleasesLease(t *testing.T) {
 	sw, gw, vm := newDHCPTestGateway(t)
 	mac := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x14}
